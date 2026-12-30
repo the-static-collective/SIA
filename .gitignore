@@ -4,3 +4,7 @@ node_modules/
 .DS_Store
 *.log
 .fishbone/
+
+# Local printbank vaults and release output
+.printbank/
+.printbank-release/
