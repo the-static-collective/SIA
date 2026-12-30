@@ -76,3 +76,23 @@ test('native Linkbank browser mirror is byte-identical and old route remains',as
  assert.deepEqual(await readFile(new URL('../src/linkbank.mjs',import.meta.url)),await readFile(new URL('../site/p/linkbank-native.mjs',import.meta.url)));
  assert.match(await readFile(new URL('../site/p/index.html',import.meta.url),'utf8'),/fetch\('\.\.\/registry\.json'/);
 });
+test('R2 song publication requires matching local source, published catalog and HEAD; no arbitrary URL or remote fetch',()=>specimen(async({root,v})=>{
+ const {createHash}=await import('node:crypto');
+ const f=path.join(root,'fixture.mp3');await writeFile(f,'Synthetic non-audio body, never distributed.');
+ const a=await v.register(f,{kind:'music',title:'Fictional song',filename:'fixture.mp3'});
+ const trackId='11111111-1111-4111-8111-111111111111',row={id:trackId,sha256:a.sha256,bytes:a.bytes,enabled:true,published_at:new Date().toISOString(),storage_provider:'r2',r2_object_key:'tracks/'+trackId+'/'+a.sha256+'.mp3'};
+ const url='https://media.abundent.org/'+row.r2_object_key,head={url,status:200,bytes:a.bytes,etag:'"'+createHash('md5').update(await readFile(f)).digest('hex')+'"',mime:'audio/mpeg',observedAt:new Date().toISOString()};
+ const p=await v.reserve(a.id,'First');
+ await assert.rejects(()=>v.placeR2(a.id,f,{...row,enabled:false},head),/Published catalog mismatch/);
+ await assert.rejects(()=>v.placeR2(a.id,f,row,{...head,etag:'"wrong"'}),/HEAD receipt mismatch/);
+ await assert.rejects(()=>v.placeR2(a.id,f,row,{...head,url:'https://evil.example/file.mp3'}),/HEAD receipt mismatch/);
+ await assert.rejects(()=>v.placeR2(a.id,f,{...row,r2_object_key:'arbitrary.mp3'},head),/content-addressed/);
+ await v.placeR2(a.id,f,row,head);await v.issue(p.id,true);
+ const r=publicRegistry(await v.events()),out=resolvePrint(r,p.id);
+ assert.equal(out.provider,'humkin-r2');assert.equal(out.url,url);assert.equal(out.sha256,a.sha256);
+ const dir=path.join(root,'r2-stage');await stage(v,dir);
+ await assert.rejects(()=>readFile(path.join(dir,'r2-public',trackId,a.sha256+'.mp3')));
+ const modified=structuredClone(r);modified.artifacts[0].location='r2-public/'+trackId+'/'+'0'.repeat(64)+'.mp3';
+ assert.throws(()=>resolvePrint(modified,p.id));await v.hold(a.id,'Test hold');
+ assert.equal(resolvePrint(publicRegistry(await v.events()),p.id).status,'HELD');
+}));

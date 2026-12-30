@@ -6,7 +6,7 @@ import {readFile,writeFile,copyFile,mkdir,stat,rename,open,lstat,mkdtemp,rm} fro
 import {constants} from 'node:fs';
 import path from 'node:path';
 import {addPacket,validateRegistry,resolvePacket,repointAsset,LINKBANK_SCHEMA} from './linkbank.mjs';
-import {SERIAL,HASH,PRINT_SCHEMA,baseUrl,artifactId,locationUrl,locationKey,resolvePrint} from '../site/p/print-resolver.mjs';
+import {SERIAL,HASH,PRINT_SCHEMA,baseUrl,artifactId,locationUrl,locationKey,resolvePrint,isR2Location} from '../site/p/print-resolver.mjs';
 const MAX=512*1024*1024,MAX_EVENTS=30000;
 const check=(x,m)=>{if(!x)throw Error(m)};
 const canon=x=>x===null||typeof x!=='object'?JSON.stringify(x):Array.isArray(x)?'['+x.map(canon).join(',')+']':'{'+Object.keys(x).sort().map(k=>JSON.stringify(k)+':'+canon(x[k])).join(',')+'}';
@@ -36,8 +36,15 @@ export function replay(events){
     s.artifacts.set(d.id,{...d,status:'held',locations:[]});break;}
    case 'place':{
     exact(d,['assetId','sha256','bytes','key','reason','verified']);const a=s.artifacts.get(d.assetId);check(a&&d.sha256===a.sha256&&d.bytes===a.bytes,'Different bytes cannot be a relocation');
-    locationKey(d.key,a.sha256);check(a.locations.length<100&&!a.locations.some(x=>x.key===d.key),'Duplicate or excessive locations');
+    locationKey(d.key,a.sha256);check(!isR2Location(d.key),'Use verified R2 placement event');check(a.locations.length<100&&!a.locations.some(x=>x.key===d.key),'Duplicate or excessive locations');
     check(d.verified==='local-staged-bytes','Unverified placement');check(!a.locations.length||e.at>a.locations.at(-1).since,'Location times must advance');
+    a.locations.push({key:d.key,since:e.at,reason:text(d.reason,240)});break;}
+   case 'place-r2':{
+    exact(d,['assetId','sha256','bytes','key','reason','verified','etag','trackId','observedAt']);
+    const a=s.artifacts.get(d.assetId);check(a&&a.kind==='music'&&a.mime==='audio/mpeg'&&d.sha256===a.sha256&&d.bytes===a.bytes,'Different or non-music bytes');
+    check(d.verified==='local-source-and-published-r2-head-match'&&/^[a-f0-9]{32}$/.test(d.etag)&&d.key==='r2-public/'+d.trackId+'/'+a.sha256+'.mp3'&&isR2Location(d.key),'Unverified R2 placement');
+    locationKey(d.key,a.sha256);time(d.observedAt);check(d.observedAt<=e.at,'Future observation');check(a.locations.length<100&&!a.locations.some(x=>x.key===d.key),'Duplicate or excessive locations');
+    check(!a.locations.length||e.at>a.locations.at(-1).since,'Location times must advance');
     a.locations.push({key:d.key,since:e.at,reason:text(d.reason,240)});break;}
    case 'reserve':{
     exact(d,['id','assetId','edition']);check(SERIAL.test(d.id)&&!s.prints.has(d.id)&&s.artifacts.has(d.assetId),'Unknown or reused print serial');
@@ -92,6 +99,25 @@ export class Vault{
    await copyVerified(carrier,this.object(a.sha256),h);let key='printstore/'+partition+'/'+a.sha256+'/'+a.filename;locationKey(key,a.sha256);
    const n=append(e,'place',{assetId:id,...h,key,reason,verified:'local-staged-bytes'});await this.commit(n);return {id,key}})
  }
+ // The operator supplies an independently observed published catalog row and
+ // a HEAD receipt. No remote music bytes are fetched by this adapter.
+ async placeR2(id,carrier,row,head,reason='Published HUMKIN R2, size and ETag match'){
+  return this.withLock(async e=>{
+   const a=replay(e).artifacts.get(id);check(a&&a.kind==='music'&&a.mime==='audio/mpeg','Only MP3 song editions');
+   const h=await hashFile(carrier);check(h.sha256===a.sha256&&h.bytes===a.bytes,'Different original bytes');
+   check(row&&row.enabled===true&&typeof row.published_at==='string'&&Number.isFinite(Date.parse(row.published_at))&&Date.parse(row.published_at)<=Date.now()&&row.storage_provider==='r2'&&row.sha256===h.sha256&&Number(row.bytes)===h.bytes,'Published catalog mismatch');
+   const key='r2-public/'+row.id+'/'+h.sha256+'.mp3';
+   check(isR2Location(key)&&row.r2_object_key==='tracks/'+row.id+'/'+h.sha256+'.mp3','Not the content-addressed HUMKIN record');
+   const url=locationUrl(replay(e).base,key,h.sha256);
+   const md5=createHash('md5');for await(const chunk of createReadStream(carrier))md5.update(chunk);
+   const etag=md5.digest('hex');check(eq(await hashFile(carrier),h),'Source changed during HEAD comparison');
+   check(head&&head.url===url&&head.status===200&&head.bytes===h.bytes&&head.etag==='"'+etag+'"'&&head.mime==='audio/mpeg','R2 HEAD receipt mismatch');
+   time(head.observedAt);check(Date.now()-Date.parse(head.observedAt)<60*60*1000&&Date.parse(head.observedAt)<=Date.now(),'R2 observation stale');
+   await copyVerified(carrier,this.object(a.sha256),h);
+   const n=append(e,'place-r2',{assetId:id,...h,key,reason,verified:'local-source-and-published-r2-head-match',etag,trackId:row.id,observedAt:head.observedAt});
+   await this.commit(n);return {id,key,url,etag};
+  })
+ }
  async reserve(id,edition,serial='print-'+randomBytes(12).toString('hex')){
   return this.withLock(async e=>{const n=append(e,'reserve',{assetId:id,edition,id:serial});await this.commit(n);return replay(n).prints.get(serial)})
  }
@@ -123,7 +149,7 @@ export async function stage(vault,out){
  const checkAbsent=async()=>{try{await lstat(out);throw Error('Release output must be new')}catch(e){if(e.code!=='ENOENT')throw e}};
  await checkAbsent();const temp=await mkdtemp(path.join(path.dirname(out),'.print-stage-'));
  try{
-  for(const a of reg.artifacts){if(a.status==='active')await copyVerified(vault.object(a.sha256),path.join(temp,a.location),{sha256:a.sha256,bytes:a.bytes})}
+  for(const a of reg.artifacts){if(a.status==='active'){const expected={sha256:a.sha256,bytes:a.bytes};check(eq(await hashFile(vault.object(a.sha256)),expected),'Staged bytes differ');if(!isR2Location(a.location))await copyVerified(vault.object(a.sha256),path.join(temp,a.location),expected)}}
   await mkdir(path.join(temp,'p'));const site=new URL('../site/p/',import.meta.url);
   for(const name of ['index.html','print-resolver.mjs','linkbank-native.mjs'])await copyFile(new URL(name,site),path.join(temp,'p',name),constants.COPYFILE_EXCL);
   await writeFile(path.join(temp,'print-registry.json'),JSON.stringify(reg,null,2)+'\n',{flag:'wx'});
